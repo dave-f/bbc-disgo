@@ -26,6 +26,8 @@ However there are a few options too:
 
 If any existing comments can't be re-applied (for example, the `;` isn't at the expected column) they are listed, and the previous output is kept as `<output file>.bak`.  No backup is made with `--wipe`.
 
+Messages are written to stderr, so the output of `--dry` can be piped or redirected.  The exit code is 0 for success, 1 for an error or 2 for incorrect usage.
+
 # Control file commands
 
 The control file currently supports 5 commands:

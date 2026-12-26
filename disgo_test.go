@@ -142,3 +142,52 @@ func TestWriteOutput(t *testing.T) {
 		t.Errorf("temporary file left behind: %v", err)
 	}
 }
+
+func TestRunDry(t *testing.T) {
+	bin := writeFile(t, "in.bin", "\x60")
+	ctl := writeFile(t, "in.ctl", fmt.Sprintf("load %s\nbase 0x2000\n", bin))
+	var stdout, stderr bytes.Buffer
+
+	if code := run([]string{"--dry", ctl}, &stdout, &stderr); code != 0 {
+		t.Fatalf("exit code %d: %s", code, stderr.String())
+	}
+	if got, want := stdout.String(), "2000 60       RTS\n"; got != want {
+		t.Errorf("stdout: got %q, want %q", got, want)
+	}
+	if !strings.Contains(stderr.String(), "Looking at") {
+		t.Errorf("messages missing from stderr: %q", stderr.String())
+	}
+}
+
+func TestRunExitCodes(t *testing.T) {
+	bin := writeFile(t, "in.bin", "\x60")
+	control := fmt.Sprintf("load %s\nbase 0x2000\n", bin)
+	noSave := writeFile(t, "nosave.ctl", control)
+	badSave := writeFile(t, "badsave.ctl", control+"save "+filepath.Join(t.TempDir(), "missing", "out.dis")+"\n")
+	good := writeFile(t, "good.ctl", control+"save "+filepath.Join(t.TempDir(), "out.dis")+"\n")
+
+	tests := []struct {
+		name string
+		args []string
+		want int
+	}{
+		{"success", []string{good}, 0},
+		{"help", []string{"-h"}, 0},
+		{"no arguments", nil, 2},
+		{"unknown flag", []string{"--nope", good}, 2},
+		{"missing control file", []string{good + ".missing"}, 1},
+		{"no output file", []string{noSave}, 1},
+		{"unwritable output", []string{badSave}, 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if got := run(tt.args, &stdout, &stderr); got != tt.want {
+				t.Errorf("got exit code %d, want %d: %s", got, tt.want, stderr.String())
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("unexpected stdout: %q", stdout.String())
+			}
+		})
+	}
+}

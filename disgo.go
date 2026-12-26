@@ -433,7 +433,7 @@ func getCommentForAddress(address int, comments []Comment) *Comment {
 	return nil
 }
 
-func dis(data []byte, baseAddress int, asmType int, writer io.Writer, applyComments bool, comments []Comment, commentColumn int) {
+func dis(data []byte, baseAddress int, asmType int, writer io.Writer, applyComments bool, comments []Comment, commentColumn int) error {
 	var currentOffset = 0
 	var totalBytes = len(data)
 	last := false
@@ -551,79 +551,93 @@ func dis(data []byte, baseAddress int, asmType int, writer io.Writer, applyComme
 		_, err := io.WriteString(writer, outputStr+"\n")
 
 		if err != nil {
-			fmt.Println(err)
-			break
+			return err
 		}
 
 		if last {
 			break
 		}
 	}
+
+	return nil
 }
 
 func main() {
+	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+}
 
-	wipeComments := flag.Bool("wipe", false, "Erase all comments")
-	commentColumn := flag.Int("column", 28, "Column number for comments")
-	useConsole := flag.Bool("dry", false, "Dry run (output to stdout rather than the specifed file)")
-	// TODO _ = flag.Bool("beebasm", false, "Write out beebasm compatible source")
+// Run the program, returning the exit code: 0 for success, 1 for an error or 2 for bad
+// usage.  Only a dry run's disassembly goes to stdout; all messages go to stderr.
+func run(args []string, stdout io.Writer, stderr io.Writer) int {
+	flags := flag.NewFlagSet("disgo", flag.ContinueOnError)
+	flags.SetOutput(stderr)
+
+	wipeComments := flags.Bool("wipe", false, "Erase all comments")
+	commentColumn := flags.Int("column", 28, "Column number for comments")
+	useConsole := flags.Bool("dry", false, "Dry run (output to stdout rather than the specifed file)")
+	// TODO _ = flags.Bool("beebasm", false, "Write out beebasm compatible source")
 
 	usageFunc := func() {
-		fmt.Println("Usage: disgo <control file>")
-		fmt.Printf("Options:\n")
-		flag.PrintDefaults()
+		fmt.Fprintln(stderr, "Usage: disgo <control file>")
+		fmt.Fprintf(stderr, "Options:\n")
+		flags.PrintDefaults()
 	}
 
-	flag.Usage = usageFunc
-	flag.Parse()
+	flags.Usage = usageFunc
 
-	if flag.NArg() != 1 {
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return 0
+	} else if err != nil {
+		return 2
+	}
+
+	if flags.NArg() != 1 {
 		usageFunc()
-		return
+		return 2
 	}
 
-	sourceFilename, targetFilename, _, p, err := parseControlFile(flag.Arg(0))
+	sourceFilename, targetFilename, _, p, err := parseControlFile(flags.Arg(0))
 
 	if err != nil {
-		fmt.Println(err)
-		return
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 
 	f, err := os.Open(sourceFilename)
 
 	if err != nil {
-		fmt.Println(err)
-		return
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 
-	fmt.Println("Looking at", sourceFilename)
+	fmt.Fprintln(stderr, "Looking at", sourceFilename)
 
 	defer f.Close()
 	data, err := ioutil.ReadAll(f)
 
 	if err != nil {
-		fmt.Println(err)
-		return
+		fmt.Fprintln(stderr, err)
+		return 1
 	}
 
 	var comments []Comment
 	var skipped []string
 
 	if *commentColumn < 28 {
-		fmt.Println("Comment column too low; defaulting to 28")
+		fmt.Fprintln(stderr, "Comment column too low; defaulting to 28")
 		*commentColumn = 28
 	}
 
 	if !*wipeComments {
 		comments, skipped, err = saveComments(targetFilename, *commentColumn)
 		if errors.Is(err, os.ErrNotExist) {
-			fmt.Println("No existing comments (new output file)")
+			fmt.Fprintln(stderr, "No existing comments (new output file)")
 		} else if err != nil {
 			// Don't carry on, as we'd overwrite comments we couldn't read
-			fmt.Println("Cannot read comments:", err)
-			return
+			fmt.Fprintln(stderr, "Cannot read comments:", err)
+			return 1
 		} else {
-			fmt.Println("Found", len(comments), "comments in", targetFilename)
+			fmt.Fprintln(stderr, "Found", len(comments), "comments in", targetFilename)
 		}
 	}
 
@@ -632,12 +646,12 @@ func main() {
 
 	if !*useConsole {
 		if len(targetFilename) == 0 {
-			fmt.Println("No output file specified (use -dry to output to console)")
-			return
+			fmt.Fprintln(stderr, "No output file specified (use -dry to output to console)")
+			return 1
 		}
 		of = &output
 	} else {
-		of = os.Stdout
+		of = stdout
 	}
 
 	for _, v := range p {
@@ -650,21 +664,24 @@ func main() {
 		} else {
 			thisSliceType = "undefined"
 		}
-		fmt.Printf("Disassembling slice length %d address 0x%x type %s\n", len(thisSlice), v[0].address, thisSliceType)
-		dis(thisSlice, v[0].address, v[0].bytetype, of, !*wipeComments, comments, *commentColumn)
+		fmt.Fprintf(stderr, "Disassembling slice length %d address 0x%x type %s\n", len(thisSlice), v[0].address, thisSliceType)
+		if err := dis(thisSlice, v[0].address, v[0].bytetype, of, !*wipeComments, comments, *commentColumn); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
 	}
 
 	// Print out comments which haven't been re-applied
 	commentsApplied := 0
 	for _, v := range comments {
 		if !v.applied {
-			fmt.Printf("Comment (originally at 0x%x) not applied: %s\n", v.address, v.comment)
+			fmt.Fprintf(stderr, "Comment (originally at 0x%x) not applied: %s\n", v.address, v.comment)
 		} else {
 			commentsApplied++
 		}
 	}
 	for _, v := range skipped {
-		fmt.Println("Comment not applied,", v)
+		fmt.Fprintln(stderr, "Comment not applied,", v)
 	}
 
 	if !*useConsole {
@@ -672,16 +689,17 @@ func main() {
 		// replace the backup which still has them
 		backup := len(skipped) > 0 || commentsApplied < len(comments)
 		if err := writeOutput(targetFilename, output.Bytes(), backup); err != nil {
-			fmt.Println(err)
-			return
+			fmt.Fprintln(stderr, err)
+			return 1
 		}
 		if backup {
-			fmt.Println("Previous output, including comments not applied, saved to", targetFilename+".bak")
+			fmt.Fprintln(stderr, "Previous output, including comments not applied, saved to", targetFilename+".bak")
 		}
 		if !*wipeComments {
-			fmt.Println("Applied", commentsApplied, "comments to", targetFilename)
+			fmt.Fprintln(stderr, "Applied", commentsApplied, "comments to", targetFilename)
 		}
 	}
 
-	fmt.Println("OK")
+	fmt.Fprintln(stderr, "OK")
+	return 0
 }
