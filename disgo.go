@@ -581,7 +581,7 @@ func main() {
 // Run the program, returning the exit code: 0 for success, 1 for an error or 2 for bad
 // usage.  Only a dry run's disassembly goes to stdout; all messages go to stderr.
 func run(args []string, stdout io.Writer, stderr io.Writer) int {
-	flags := flag.NewFlagSet("disgo", flag.ContinueOnError)
+	flags := flag.NewFlagSet("bbc-disgo", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 
 	wipeComments := flags.Bool("wipe", false, "Erase all comments")
@@ -590,7 +590,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	// TODO _ = flags.Bool("beebasm", false, "Write out beebasm compatible source")
 
 	usageFunc := func() {
-		fmt.Fprintln(stderr, "Usage: disgo <control file>")
+		fmt.Fprintln(stderr, "Usage: bbc-disgo [options] <control file>")
 		fmt.Fprintf(stderr, "Options:\n")
 		flags.PrintDefaults()
 	}
