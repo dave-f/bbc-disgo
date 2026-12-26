@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/ioutil"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -226,6 +225,7 @@ type CodePoint struct {
 // data <address>,<count> - mark a region as data (can be used multiple times)
 // exec <address> - set the execution address
 // save <file> - the target file
+// Blank lines, and lines starting with # or ;, are ignored
 func parseControlFile(controlfilename string) (string, string, int, [][]CodePoint, error) {
 
 	var parsedLoadFile string
@@ -249,18 +249,29 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 	dataBlocks := make([]DataBlock, 0, 5)
 	s := bufio.NewScanner(f)
 
-	for s.Scan() {
+	for lineNum := 1; s.Scan(); lineNum++ {
 		l := strings.TrimSpace(s.Text())
-		if strings.HasPrefix(l, "load") {
-			parsedLoadFile = strings.TrimSpace(strings.TrimPrefix(l, "load"))
-		} else if strings.HasPrefix(l, "base") {
-			base, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(l, "base")), 0, 0)
+		if l == "" || l[0] == '#' || l[0] == ';' {
+			continue
+		}
+
+		// Split into the command and its argument
+		command, arg := l, ""
+		if i := strings.IndexAny(l, " \t"); i != -1 {
+			command, arg = l[:i], strings.TrimSpace(l[i:])
+		}
+
+		switch command {
+		case "load":
+			parsedLoadFile = arg
+		case "base":
+			base, err := strconv.ParseInt(arg, 0, 0)
 			if err != nil {
 				return "", "", -1, nil, err
 			}
 			parsedBase = int(base)
-		} else if strings.HasPrefix(l, "data") {
-			cmd := strings.Split(strings.TrimPrefix(l, "data"), ",")
+		case "data":
+			cmd := strings.Split(arg, ",")
 			if len(cmd) != 2 {
 				return "", "", -1, nil, errors.New("bad data command")
 			}
@@ -276,15 +287,21 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 			newBlock.address = int(parsedAddress)
 			newBlock.length = int(parsedLength)
 			dataBlocks = append(dataBlocks, newBlock)
-		} else if strings.HasPrefix(l, "save") {
-			parsedSaveFile = strings.TrimSpace(strings.TrimPrefix(l, "save"))
-		} else if strings.HasPrefix(l, "exec") {
-			exec, err := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(l, "exec")), 0, 0)
+		case "save":
+			parsedSaveFile = arg
+		case "exec":
+			exec, err := strconv.ParseInt(arg, 0, 0)
 			if err != nil {
 				return "", "", -1, nil, err
 			}
 			parsedExec = int(exec)
+		default:
+			return "", "", -1, nil, fmt.Errorf("unknown command %q on line %d of control file", command, lineNum)
 		}
+	}
+
+	if err := s.Err(); err != nil {
+		return "", "", -1, nil, err
 	}
 
 	if parsedBase == -1 {
@@ -323,19 +340,14 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 		}
 	}
 
-	// Finally, create the slices from the data types
-	lastByteType := -1
-	idx := -1
+	// Finally, split into runs of the same byte type
+	start := 0
 
-	for _, v := range d {
-		if v.bytetype != lastByteType {
-			// fmt.Printf("New slice at 0x%x\n", v.address)
-			idx++
-			r = append(r, make([]CodePoint, 0, filesize))
+	for i := 1; i <= len(d); i++ {
+		if i == len(d) || d[i].bytetype != d[start].bytetype {
+			r = append(r, d[start:i])
+			start = i
 		}
-		// add to current slice
-		r[idx] = append(r[idx], v)
-		lastByteType = v.bytetype
 	}
 
 	return parsedLoadFile, parsedSaveFile, parsedExec, r, nil
@@ -433,7 +445,7 @@ func getCommentForAddress(address int, comments []Comment) *Comment {
 	return nil
 }
 
-func dis(data []byte, baseAddress int, asmType int, writer io.Writer, applyComments bool, comments []Comment, commentColumn int) error {
+func dis(data []byte, baseAddress int, asmType int, writer io.Writer, comments []Comment, commentColumn int) error {
 	var currentOffset = 0
 	var totalBytes = len(data)
 	last := false
@@ -603,17 +615,9 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 		return 1
 	}
 
-	f, err := os.Open(sourceFilename)
-
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-
 	fmt.Fprintln(stderr, "Looking at", sourceFilename)
 
-	defer f.Close()
-	data, err := ioutil.ReadAll(f)
+	data, err := os.ReadFile(sourceFilename)
 
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -665,7 +669,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 			thisSliceType = "undefined"
 		}
 		fmt.Fprintf(stderr, "Disassembling slice length %d address 0x%x type %s\n", len(thisSlice), v[0].address, thisSliceType)
-		if err := dis(thisSlice, v[0].address, v[0].bytetype, of, !*wipeComments, comments, *commentColumn); err != nil {
+		if err := dis(thisSlice, v[0].address, v[0].bytetype, of, comments, *commentColumn); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

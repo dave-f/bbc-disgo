@@ -40,6 +40,8 @@ data <address>,<length> Mark the range at address,length as data
 save <string>           Set the output file
 ````
 
+Any other command is an error.  Blank lines and lines starting with `#` or `;` are ignored.
+
 Numbers (ie `address` and `length`) can be decimal or hex (prefixed with `0x`).  See `example-control-file` for an example of a control file.
 
 # Example output
