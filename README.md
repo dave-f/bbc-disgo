@@ -24,6 +24,8 @@ However there are a few options too:
 --dry      Write disassembly to stdout rather than the target file (default off)
 ````
 
+If any existing comments can't be re-applied (for example, the `;` isn't at the expected column) they are listed, and the previous output is kept as `<output file>.bak`.  No backup is made with `--wipe`.
+
 # Control file commands
 
 The control file currently supports 5 commands:

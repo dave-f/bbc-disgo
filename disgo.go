@@ -2,12 +2,14 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"io/ioutil"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -310,6 +312,9 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 	for _, v := range dataBlocks {
 		//fmt.Printf("Data block at 0x%x, length %d\n", v.address, v.length)
 		fileOffs := v.address - parsedBase // file offset
+		if fileOffs < 0 {
+			return "", "", -1, nil, fmt.Errorf("block at 0x%x is below base address 0x%x", v.address, parsedBase)
+		}
 		if fileOffs+v.length > filesize {
 			return "", "", -1, nil, fmt.Errorf("block at 0x%x exceeds filesize", v.address)
 		}
@@ -342,40 +347,81 @@ type Comment struct {
 	applied bool
 }
 
-// Go through the target file, saving all comments and their address
-func saveComments(targetFilename string, commentCol int) ([]Comment, error) {
+// Go through the target file, saving all comments and their address.  Also returns
+// a description of each line which has a comment we can't re-apply, either because it
+// isn't at the comment column or because the line doesn't start with an address.
+func saveComments(targetFilename string, commentCol int) ([]Comment, []string, error) {
 	f, err := os.Open(targetFilename)
 
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	defer f.Close()
 
 	comments := make([]Comment, 0, 10)
+	var skipped []string
 	s := bufio.NewScanner(f)
 
-	for s.Scan() {
+	for lineNum := 1; s.Scan(); lineNum++ {
 		l := s.Text()
-		if len(l) > commentCol {
-			p := strings.SplitN(l, " ", 2)
-			if (l[commentCol] == ';') && (len(p) == 2) {
-				a, err := strconv.ParseInt(p[0], 16, 0)
-				if err == nil {
-					c := strings.SplitN(l, ";", 2)
-					// fmt.Println("Comment at", p[0], "->", c[1])
-					var newComment Comment
-					newComment.address = int(a)
-					newComment.comment = c[1]
-					comments = append(comments, newComment)
-				} else {
-					fmt.Println("Error parsing comments", err)
-				}
-			}
+		// The disassembly itself never contains a semicolon, so any we find is a comment
+		firstCol := strings.Index(l, ";")
+		if firstCol == -1 {
+			continue
+		}
+		if len(l) <= commentCol || l[commentCol] != ';' {
+			skipped = append(skipped, fmt.Sprintf("line %d: comment at column %d, expected %d: %s", lineNum, firstCol, commentCol, l))
+			continue
+		}
+		a, err := strconv.ParseInt(strings.SplitN(l, " ", 2)[0], 16, 0)
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("line %d: no address for comment: %s", lineNum, l))
+			continue
+		}
+		comments = append(comments, Comment{address: int(a), comment: l[firstCol+1:]})
+	}
+
+	if err := s.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	return comments, skipped, nil
+}
+
+// Write the output via a temporary file, so a failure part way through can't damage an
+// existing target.  If backup is set, the existing target is first copied to <target>.bak
+func writeOutput(targetFilename string, output []byte, backup bool) error {
+	// If the target is a symlink, replace the file it points to rather than the link
+	if resolved, err := filepath.EvalSymlinks(targetFilename); err == nil {
+		targetFilename = resolved
+	}
+
+	var perm os.FileMode = 0666
+	if fi, err := os.Stat(targetFilename); err == nil {
+		perm = fi.Mode().Perm()
+	}
+
+	if backup {
+		old, err := os.ReadFile(targetFilename)
+		if err != nil {
+			return err
+		}
+		if err := os.WriteFile(targetFilename+".bak", old, perm); err != nil {
+			return err
 		}
 	}
 
-	return comments, nil
+	tempFilename := targetFilename + ".tmp"
+	if err := os.WriteFile(tempFilename, output, perm); err != nil {
+		os.Remove(tempFilename)
+		return err
+	}
+	if err := os.Rename(tempFilename, targetFilename); err != nil {
+		os.Remove(tempFilename)
+		return err
+	}
+	return nil
 }
 
 func getCommentForAddress(address int, comments []Comment) *Comment {
@@ -451,7 +497,7 @@ func dis(data []byte, baseAddress int, asmType int, writer io.Writer, applyComme
 			case IMPA:
 				outputStr += " A"
 			case BRA:
-				branchRange := int(int8(data[currentOffset] + 1))
+				branchRange := int(int8(data[currentOffset])) + 1
 				branchTarget := (currentOffset + branchRange) + baseAddress
 				outputStr += fmt.Sprintf(" &%04X", branchTarget)
 				currentOffset++
@@ -561,6 +607,7 @@ func main() {
 	}
 
 	var comments []Comment
+	var skipped []string
 
 	if *commentColumn < 28 {
 		fmt.Println("Comment column too low; defaulting to 28")
@@ -568,27 +615,27 @@ func main() {
 	}
 
 	if !*wipeComments {
-		comments, err = saveComments(targetFilename, *commentColumn)
-		if err != nil {
-			fmt.Println("Cannot read comments (new output file?)")
+		comments, skipped, err = saveComments(targetFilename, *commentColumn)
+		if errors.Is(err, os.ErrNotExist) {
+			fmt.Println("No existing comments (new output file)")
+		} else if err != nil {
+			// Don't carry on, as we'd overwrite comments we couldn't read
+			fmt.Println("Cannot read comments:", err)
+			return
 		} else {
 			fmt.Println("Found", len(comments), "comments in", targetFilename)
 		}
 	}
 
-	var of *os.File
+	var of io.Writer
+	var output bytes.Buffer
 
 	if !*useConsole {
 		if len(targetFilename) == 0 {
 			fmt.Println("No output file specified (use -dry to output to console)")
 			return
 		}
-		of, err = os.Create(targetFilename)
-		if err != nil {
-			fmt.Println(err)
-			return
-		}
-		defer of.Close()
+		of = &output
 	} else {
 		of = os.Stdout
 	}
@@ -608,16 +655,30 @@ func main() {
 	}
 
 	// Print out comments which haven't been re-applied
-	if !*wipeComments {
-		commentsApplied := 0
-		for _, v := range comments {
-			if !v.applied {
-				fmt.Printf("Comment (originally at 0x%x) not applied: %s\n", v.address, v.comment)
-			} else {
-				commentsApplied++
-			}
+	commentsApplied := 0
+	for _, v := range comments {
+		if !v.applied {
+			fmt.Printf("Comment (originally at 0x%x) not applied: %s\n", v.address, v.comment)
+		} else {
+			commentsApplied++
 		}
-		if !*useConsole {
+	}
+	for _, v := range skipped {
+		fmt.Println("Comment not applied,", v)
+	}
+
+	if !*useConsole {
+		// Only back up when comments would be lost, so that a later clean run doesn't
+		// replace the backup which still has them
+		backup := len(skipped) > 0 || commentsApplied < len(comments)
+		if err := writeOutput(targetFilename, output.Bytes(), backup); err != nil {
+			fmt.Println(err)
+			return
+		}
+		if backup {
+			fmt.Println("Previous output, including comments not applied, saved to", targetFilename+".bak")
+		}
+		if !*wipeComments {
 			fmt.Println("Applied", commentsApplied, "comments to", targetFilename)
 		}
 	}
