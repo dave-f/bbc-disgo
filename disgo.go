@@ -286,6 +286,9 @@ type ControlFile struct {
 	words    []WordTable
 	splits   []Split
 	labels   map[int]string // keyed on runtime address
+	entries  []int          // runtime addresses to find the code from
+	segments []segment
+	notes    []string // anything to tell the user about finding the code
 }
 
 // Parse a comma separated list of between min and max numbers
@@ -334,6 +337,7 @@ func parseControlFile(controlfilename string) (*ControlFile, error) {
 	}
 
 	dataBlocks := make([]DataBlock, 0, 5)
+	var entryTables []WordTable
 	s := bufio.NewScanner(f)
 
 	for lineNum := 1; s.Scan(); lineNum++ {
@@ -363,7 +367,13 @@ func parseControlFile(controlfilename string) (*ControlFile, error) {
 				return nil, err
 			}
 			dataBlocks = append(dataBlocks, DataBlock{n[0], n[1]})
-		case "words":
+		case "entry":
+			n, err := parseNumbers(command, arg, 1, 1)
+			if err != nil {
+				return nil, err
+			}
+			c.entries = append(c.entries, n[0])
+		case "words", "entries":
 			n, err := parseNumbers(command, arg, 2, 3)
 			if err != nil {
 				return nil, err
@@ -372,7 +382,10 @@ func parseControlFile(controlfilename string) (*ControlFile, error) {
 				n = append(n, 2)
 			}
 			if n[1] < 1 || n[2] < 2 {
-				return nil, errors.New("bad words command")
+				return nil, fmt.Errorf("bad %s command", command)
+			}
+			if command == "entries" {
+				entryTables = append(entryTables, WordTable{n[0], n[1], n[2]})
 			}
 			c.words = append(c.words, WordTable{n[0], n[1], n[2]})
 			for i := 0; i < n[1]; i++ {
@@ -477,6 +490,38 @@ func parseControlFile(controlfilename string) (*ControlFile, error) {
 			return nil, fmt.Errorf("reloc at 0x%x is out of range or overlaps another", v.address)
 		}
 		end = v.address + v.length
+	}
+
+	c.segments = makeSegments(c.base, filesize, c.relocs)
+
+	// If there are any entry points, the code is only what can be reached from them
+	if len(c.entries) > 0 || len(entryTables) > 0 {
+		data, err := os.ReadFile(c.loadFile)
+		if err != nil {
+			return nil, err
+		}
+		for _, address := range c.entries {
+			if _, ok := c.offset(address); !ok {
+				return nil, fmt.Errorf("entry 0x%x is outside the file", address)
+			}
+		}
+		for _, table := range entryTables {
+			for i := 0; i < table.count; i++ {
+				offset := table.address - c.base + i*table.stride
+				c.entries = append(c.entries, int(data[offset])|int(data[offset+1])<<8)
+			}
+		}
+		isData := make([]bool, filesize)
+		for i := range d {
+			isData[i] = d[i].bytetype == DATA
+		}
+		var isCode []bool
+		isCode, c.notes = trace(c, data, isData)
+		for i := range d {
+			if !isCode[i] {
+				d[i].bytetype = DATA
+			}
+		}
 	}
 
 	// Finally, split into runs of the same byte type
@@ -754,6 +799,19 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
+	}
+
+	if len(control.entries) > 0 {
+		found := 0
+		for _, block := range control.blocks {
+			if block[0].bytetype == CODE {
+				found += len(block)
+			}
+		}
+		fmt.Fprintf(stderr, "Found %d bytes of code from %d entry points\n", found, len(control.entries))
+		for _, v := range control.notes {
+			fmt.Fprintln(stderr, "Check", v)
+		}
 	}
 
 	var comments []Comment

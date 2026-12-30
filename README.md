@@ -45,6 +45,10 @@ cpu <6502|65c02>        Set the processor (default 65c02).  With 6502, the 65C02
 words <address>,<count>[,<stride>]
                         Mark a table of 16 bit addresses as data.  Each is stride bytes
                         after the last (default 2)
+entry <address>         Find the code by following it from this address (see below)
+entries <address>,<count>[,<stride>]
+                        The same as words, for a table of addresses of code.  Each one is
+                        also an entry
 split <low>,<high>[,<before>]
                         The immediate instructions at low and high load the two halves of
                         an address.  If given, before is how far that value is before the
@@ -57,6 +61,19 @@ label <address> <name>  Name an address
 Any other command is an error.  Blank lines and lines starting with `#` or `;` are ignored.
 
 Numbers (ie `address` and `length`) can be decimal or hex (prefixed with `0x`).  See `example-control-file` for an example of a control file.
+
+# Finding the code
+
+Normally everything is code unless it's marked with `data` or `words`.  If there are any `entry` or `entries` commands, it's the other way round: only code which can be reached from those addresses is treated as code, and the rest is data.  Anything marked as data stays that way.
+
+For example, `entry 0x1900` follows the program from `0x1900`, including both sides of each branch and every subroutine.  Places which need checking are listed:
+
+- Jumps through an address in memory, eg. `JMP (&70)`.  Add an `entry` for each place it can go, or `entries` if there's a table of them.
+- Code which leads into data, an undefined instruction or the middle of another instruction.  This can happen when a subroutine never returns or is followed by its parameters, or a branch is always taken.  Marking what follows as `data` stops it there.
+
+Code which is only used as an interrupt or event handler, through a MOS vector or when Break is pressed (`*FX 247`) also needs an `entry`.  Code which is never used is left as data.
+
+As with `label`, the address for `entry` is the one used when the program runs, ie. after any `reloc`.
 
 # Reassembling
 
