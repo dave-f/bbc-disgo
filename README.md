@@ -45,6 +45,10 @@ cpu <6502|65c02>        Set the processor (default 65c02).  With 6502, the 65C02
 words <address>,<count>[,<stride>]
                         Mark a table of 16 bit addresses as data.  Each is stride bytes
                         after the last (default 2)
+split <low>,<high>[,<before>]
+                        The immediate instructions at low and high load the two halves of
+                        an address.  If given, before is how far that value is before the
+                        address it's really for, eg. 1 for a loop which counts down to 1
 reloc <address>,<length>,<runtime>
                         The range at address,length is moved to runtime before it's used
 label <address> <name>  Name an address
@@ -58,9 +62,9 @@ Numbers (ie `address` and `length`) can be decimal or hex (prefixed with `0x`). 
 
 With `--source`, the program is also written out as source for [baron](https://github.com/waitingforvsync/baron), or [beebasm](https://github.com/stardot/beebasm) with `--asm beebasm`, which should assemble to an identical file.  Labels are made for every address that's referred to, and comments are copied from the target file.  The file is overwritten each time, and is written even with `--dry`.
 
-The `words`, `reloc` and `label` commands only affect this source.  The addresses for `label` are the ones used when the program runs, ie. after any `reloc`; all the others are where the file loads.
+The `split`, `reloc` and `label` commands only affect this source.  The addresses for `label` are the ones used when the program runs, ie. after any `reloc`; all the others are where the file loads.
 
-Addresses which are loaded in two halves (eg. `LDA #&46` and `LDA #&28`) can't be spotted, so are left as numbers.  These need fixing by hand before moving any code.
+Addresses which are loaded in two halves (eg. `LDA #&46` and `LDA #&28`) can't be spotted automatically, so are left as numbers unless there's a `split` command for them.  These need finding before moving any code.
 
 # Example output
 

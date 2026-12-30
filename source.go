@@ -27,6 +27,14 @@ type source struct {
 	start    []int          // offset of the start of the instruction or word each byte is in
 	word     []bool         // set at the first byte of an address in a table
 	labels   map[int]string // keyed on file offset
+	halves   map[int]half   // keyed on the offset of the instruction
+}
+
+// An immediate value which is half of an address
+type half struct {
+	function string
+	address  int
+	before   int
 }
 
 func (s *source) segmentAt(offset int) segment {
@@ -123,6 +131,7 @@ func newSource(control *ControlFile, data []byte) (*source, error) {
 		start:   make([]int, len(data)),
 		word:    make([]bool, len(data)),
 		labels:  make(map[int]string),
+		halves:  make(map[int]half),
 	}
 
 	// Split the file up by where each part runs
@@ -206,6 +215,31 @@ func newSource(control *ControlFile, data []byte) (*source, error) {
 		}
 	}
 
+	for _, split := range control.splits {
+		var value [2]int
+		for i, address := range []int{split.low, split.high} {
+			offset := address - control.base
+			if offset < 0 || offset >= len(data) || !s.isCode[offset] || s.start[offset] != offset {
+				return nil, fmt.Errorf("no instruction at 0x%x for split", address)
+			}
+			if _, mode := decode(data[offset], control.nmos); mode != IMM {
+				return nil, fmt.Errorf("instruction at 0x%x for split isn't immediate", address)
+			}
+			if _, ok := s.halves[offset]; ok {
+				return nil, fmt.Errorf("instruction at 0x%x is in more than one split", address)
+			}
+			value[i] = int(data[offset+1])
+			s.halves[offset] = half{}
+		}
+		address := (value[0] | value[1]<<8) + split.before
+		if _, ok := s.offset(address); !ok && control.labels[address] == "" {
+			return nil, fmt.Errorf("split at 0x%x is for 0x%x, which is outside the file and has no label", split.low, address)
+		}
+		s.addLabel(address, "loc")
+		s.halves[split.low-control.base] = half{"LO", address, split.before}
+		s.halves[split.high-control.base] = half{"HI", address, split.before}
+	}
+
 	names := make(map[string]bool)
 	for _, name := range s.labels {
 		if names[name] {
@@ -242,6 +276,13 @@ func (s *source) instruction(offset int) string {
 	case IMPA:
 		return text + " A"
 	case IMM:
+		if h, ok := s.halves[offset]; ok {
+			target := s.operand(h.address)
+			if h.before != 0 {
+				target += fmt.Sprintf("%+d", -h.before)
+			}
+			return fmt.Sprintf("%s #%s(%s)", text, h.function, target)
+		}
 		return fmt.Sprintf("%s #&%02X", text, address)
 	}
 	return text + " " + fmt.Sprintf(formats[mode], s.operand(address))

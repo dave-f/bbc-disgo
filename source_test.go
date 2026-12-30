@@ -55,6 +55,10 @@ func TestWriteSource(t *testing.T) {
 			"ORG &2000", "EQUW loc_2006", "EQUB &01", "EQUW loc_2007", "EQUB &02",
 			".loc_2006", "RTS", ".loc_2007", "RTS",
 			`SAVE "in.bin", &2000, &2008, &2000`}},
+		{"split", "\xA2\x09\xA0\x20\xA9\x08\xA9\x20\x60\x01", "data 0x2009,1\nsplit 0x2000,0x2002\nsplit 0x2004,0x2006,1\n", []string{
+			"ORG &2000", "LDX #LO(data_2009)", "LDY #HI(data_2009)", "LDA #LO(data_2009-1)", "LDA #HI(data_2009-1)", "RTS",
+			".data_2009", "EQUB &01",
+			`SAVE "in.bin", &2000, &200A, &2000`}},
 		{"not known to the assemblers", "\xDB\xCB\xDA", "cpu 65c02\n", []string{
 			"CPU 1", "ORG &2000", "EQUB &DB", "EQUB &CB", "PHX",
 			`SAVE "in.bin", &2000, &2003, &2000`}},
@@ -99,6 +103,21 @@ func TestBadSourceCommands(t *testing.T) {
 	for _, bad := range []string{"cpu z80", "label 0x2000 2bad", "label 0x2000 a\nlabel 0x2001 a", "words 0x2003,1",
 		"words 0x2000,1,1", "reloc 0x2000,5,0x900", "reloc 0x2000,3,0x900\nreloc 0x2002,1,0xA00"} {
 		if _, err := parseControlFile(writeFile(t, "bad.ctl", fmt.Sprintf("load %s\nbase 0x2000\n%s\n", bin, bad))); err == nil {
+			t.Errorf("%q: expected an error", bad)
+		}
+	}
+}
+
+func TestBadSplits(t *testing.T) {
+	program := []byte("\xA2\x00\xA0\x20\x60\xA2\x00\xA0\x90")
+	bin := writeFile(t, "in.bin", string(program))
+	for _, bad := range []string{"split 0x2001,0x2002", "split 0x2000,0x2004", "split 0x2000,0x3000",
+		"split 0x2000,0x2002\nsplit 0x2000,0x2002", "split 0x2005,0x2007"} {
+		c, err := parseControlFile(writeFile(t, "bad.ctl", fmt.Sprintf("load %s\nbase 0x2000\n%s\n", bin, bad)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeSource(&bytes.Buffer{}, BARON, c, program, nil); err == nil {
 			t.Errorf("%q: expected an error", bad)
 		}
 	}

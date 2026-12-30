@@ -268,6 +268,13 @@ type WordTable struct {
 	stride  int
 }
 
+// An address which is loaded in two halves by separate instructions
+type Split struct {
+	low    int // address of the instruction with the low byte
+	high   int // address of the instruction with the high byte
+	before int // how far the value is before the address it's for
+}
+
 type ControlFile struct {
 	loadFile string
 	saveFile string
@@ -277,6 +284,7 @@ type ControlFile struct {
 	blocks   [][]CodePoint
 	relocs   []Reloc
 	words    []WordTable
+	splits   []Split
 	labels   map[int]string // keyed on runtime address
 }
 
@@ -370,6 +378,15 @@ func parseControlFile(controlfilename string) (*ControlFile, error) {
 			for i := 0; i < n[1]; i++ {
 				dataBlocks = append(dataBlocks, DataBlock{n[0] + i*n[2], 2})
 			}
+		case "split":
+			n, err := parseNumbers(command, arg, 2, 3)
+			if err != nil {
+				return nil, err
+			}
+			if len(n) == 2 {
+				n = append(n, 0)
+			}
+			c.splits = append(c.splits, Split{n[0], n[1], n[2]})
 		case "reloc":
 			n, err := parseNumbers(command, arg, 3, 3)
 			if err != nil {
