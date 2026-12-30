@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -208,6 +209,40 @@ var opmode = [...]int{
 	IMM, INDX, IMP, IMP, ZP, ZP, ZP, IMP, IMP, IMM, IMP, IMP, ABS, ABS, ABS, IMP, // E0
 	BRA, INDY, IND, IMP, ZP, ZPX, ZPX, IMP, IMP, ABSY, IMP, IMP, ABS, ABSX, ABSX, IMP} // F0
 
+// Look up an opcode, giving its index into opstring and its addressing mode.  With nmos set,
+// the instructions and modes added by the 65C02 are undefined
+func decode(opcode byte, nmos bool) (name int, mode int) {
+	name, mode = opname[opcode], opmode[opcode]
+	if nmos {
+		switch name {
+		case I_BRA, I_PHX, I_PHY, I_PLX, I_PLY, I_STP, I_STZ, I_TRB, I_TSB, I_WAI:
+			name = I_XXX
+		}
+		switch opcode {
+		case 0x1A, 0x3A, 0x34, 0x3C, 0x89: // INC A, DEC A and the extra BIT modes
+			name = I_XXX
+		}
+		if mode == IND || mode == IND1X {
+			name = I_XXX
+		}
+	}
+	if name == I_XXX {
+		mode = IMP
+	}
+	return
+}
+
+// The number of operand bytes used by an addressing mode
+func operandBytes(mode int) int {
+	switch {
+	case mode > MARK3:
+		return 2
+	case mode > MARK2:
+		return 1
+	}
+	return 0
+}
+
 const (
 	DATA = iota
 	CODE
@@ -219,24 +254,68 @@ type CodePoint struct {
 	bytetype int // CODE or DATA
 }
 
-// Parse the control file.  Control files currently have 5 commands:
-// load <file> - the source file
-// base <address> - set the base address
-// data <address>,<count> - mark a region as data (can be used multiple times)
-// exec <address> - set the execution address
-// save <file> - the target file
-// Blank lines, and lines starting with # or ;, are ignored
-func parseControlFile(controlfilename string) (string, string, int, [][]CodePoint, error) {
+// A block of code or data which is moved to another address before it's used
+type Reloc struct {
+	address int // where it's loaded
+	length  int
+	runtime int // where it's moved to
+}
 
-	var parsedLoadFile string
-	var parsedSaveFile string
-	var parsedBase int = -1
-	var parsedExec int = -1
+// A table of addresses, each one stride bytes after the last
+type WordTable struct {
+	address int
+	count   int
+	stride  int
+}
+
+type ControlFile struct {
+	loadFile string
+	saveFile string
+	base     int
+	exec     int  // -1 if not given
+	nmos     bool // treat the 65C02's extra opcodes as undefined
+	blocks   [][]CodePoint
+	relocs   []Reloc
+	words    []WordTable
+	labels   map[int]string // keyed on runtime address
+}
+
+// Parse a comma separated list of between min and max numbers
+func parseNumbers(command string, arg string, min int, max int) ([]int, error) {
+	fields := strings.Split(arg, ",")
+	if len(fields) < min || len(fields) > max {
+		return nil, fmt.Errorf("bad %s command", command)
+	}
+	numbers := make([]int, 0, max)
+	for _, v := range fields {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 0, 0)
+		if err != nil {
+			return nil, err
+		}
+		numbers = append(numbers, int(n))
+	}
+	return numbers, nil
+}
+
+func validLabel(name string) bool {
+	for i, c := range name {
+		letter := c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		if !letter && (i == 0 || c < '0' || c > '9') {
+			return false
+		}
+	}
+	return name != ""
+}
+
+// Parse the control file.  The commands are described in README.md
+func parseControlFile(controlfilename string) (*ControlFile, error) {
+
+	c := &ControlFile{base: -1, exec: -1, labels: make(map[int]string)}
 
 	f, err := os.Open(controlfilename)
 
 	if err != nil {
-		return "", "", -1, nil, err
+		return nil, err
 	}
 
 	defer f.Close()
@@ -263,55 +342,89 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 
 		switch command {
 		case "load":
-			parsedLoadFile = arg
+			c.loadFile = arg
 		case "base":
 			base, err := strconv.ParseInt(arg, 0, 0)
 			if err != nil {
-				return "", "", -1, nil, err
+				return nil, err
 			}
-			parsedBase = int(base)
+			c.base = int(base)
 		case "data":
-			cmd := strings.Split(arg, ",")
-			if len(cmd) != 2 {
-				return "", "", -1, nil, errors.New("bad data command")
-			}
-			parsedAddress, err := strconv.ParseInt(strings.TrimSpace(cmd[0]), 0, 0)
+			n, err := parseNumbers(command, arg, 2, 2)
 			if err != nil {
-				return "", "", -1, nil, err
+				return nil, err
 			}
-			parsedLength, err := strconv.ParseInt(strings.TrimSpace(cmd[1]), 0, 0)
+			dataBlocks = append(dataBlocks, DataBlock{n[0], n[1]})
+		case "words":
+			n, err := parseNumbers(command, arg, 2, 3)
 			if err != nil {
-				return "", "", -1, nil, err
+				return nil, err
 			}
-			var newBlock DataBlock
-			newBlock.address = int(parsedAddress)
-			newBlock.length = int(parsedLength)
-			dataBlocks = append(dataBlocks, newBlock)
+			if len(n) == 2 {
+				n = append(n, 2)
+			}
+			if n[1] < 1 || n[2] < 2 {
+				return nil, errors.New("bad words command")
+			}
+			c.words = append(c.words, WordTable{n[0], n[1], n[2]})
+			for i := 0; i < n[1]; i++ {
+				dataBlocks = append(dataBlocks, DataBlock{n[0] + i*n[2], 2})
+			}
+		case "reloc":
+			n, err := parseNumbers(command, arg, 3, 3)
+			if err != nil {
+				return nil, err
+			}
+			c.relocs = append(c.relocs, Reloc{n[0], n[1], n[2]})
+		case "label":
+			fields := strings.Fields(arg)
+			if len(fields) != 2 || !validLabel(fields[1]) {
+				return nil, fmt.Errorf("bad label command on line %d of control file", lineNum)
+			}
+			address, err := strconv.ParseInt(fields[0], 0, 0)
+			if err != nil {
+				return nil, err
+			}
+			for a, name := range c.labels {
+				if name == fields[1] || a == int(address) {
+					return nil, fmt.Errorf("duplicate label on line %d of control file", lineNum)
+				}
+			}
+			c.labels[int(address)] = fields[1]
+		case "cpu":
+			switch strings.ToLower(arg) {
+			case "6502":
+				c.nmos = true
+			case "65c02":
+				c.nmos = false
+			default:
+				return nil, fmt.Errorf("unknown cpu %q", arg)
+			}
 		case "save":
-			parsedSaveFile = arg
+			c.saveFile = arg
 		case "exec":
 			exec, err := strconv.ParseInt(arg, 0, 0)
 			if err != nil {
-				return "", "", -1, nil, err
+				return nil, err
 			}
-			parsedExec = int(exec)
+			c.exec = int(exec)
 		default:
-			return "", "", -1, nil, fmt.Errorf("unknown command %q on line %d of control file", command, lineNum)
+			return nil, fmt.Errorf("unknown command %q on line %d of control file", command, lineNum)
 		}
 	}
 
 	if err := s.Err(); err != nil {
-		return "", "", -1, nil, err
+		return nil, err
 	}
 
-	if parsedBase == -1 {
-		return "", "", -1, nil, errors.New("missing base address")
+	if c.base == -1 {
+		return nil, errors.New("missing base address")
 	}
 
-	fi, err := os.Stat(parsedLoadFile)
+	fi, err := os.Stat(c.loadFile)
 
 	if err != nil {
-		return "", "", -1, nil, errors.New("error reading input file")
+		return nil, errors.New("error reading input file")
 	}
 
 	filesize := int(fi.Size())
@@ -321,23 +434,32 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 	// Assume all bytes are code to begin with
 	for i := 0; i < filesize; i++ {
 		d[i].offset = i
-		d[i].address = parsedBase + i
+		d[i].address = c.base + i
 		d[i].bytetype = CODE
 	}
 
 	// Now go through data segments above and set up the byte types
 	for _, v := range dataBlocks {
 		//fmt.Printf("Data block at 0x%x, length %d\n", v.address, v.length)
-		fileOffs := v.address - parsedBase // file offset
+		fileOffs := v.address - c.base // file offset
 		if fileOffs < 0 {
-			return "", "", -1, nil, fmt.Errorf("block at 0x%x is below base address 0x%x", v.address, parsedBase)
+			return nil, fmt.Errorf("block at 0x%x is below base address 0x%x", v.address, c.base)
 		}
 		if fileOffs+v.length > filesize {
-			return "", "", -1, nil, fmt.Errorf("block at 0x%x exceeds filesize", v.address)
+			return nil, fmt.Errorf("block at 0x%x exceeds filesize", v.address)
 		}
 		for i, j := fileOffs, 0; j < v.length; i, j = i+1, j+1 {
 			d[i].bytetype = DATA
 		}
+	}
+
+	sort.Slice(c.relocs, func(i, j int) bool { return c.relocs[i].address < c.relocs[j].address })
+	end := c.base
+	for _, v := range c.relocs {
+		if v.length < 1 || v.address < end || v.address+v.length > c.base+filesize {
+			return nil, fmt.Errorf("reloc at 0x%x is out of range or overlaps another", v.address)
+		}
+		end = v.address + v.length
 	}
 
 	// Finally, split into runs of the same byte type
@@ -350,7 +472,8 @@ func parseControlFile(controlfilename string) (string, string, int, [][]CodePoin
 		}
 	}
 
-	return parsedLoadFile, parsedSaveFile, parsedExec, r, nil
+	c.blocks = r
+	return c, nil
 }
 
 type Comment struct {
@@ -445,35 +568,20 @@ func getCommentForAddress(address int, comments []Comment) *Comment {
 	return nil
 }
 
-func dis(data []byte, baseAddress int, asmType int, writer io.Writer, comments []Comment, commentColumn int) error {
+func dis(data []byte, baseAddress int, asmType int, writer io.Writer, comments []Comment, commentColumn int, nmos bool) error {
 	var currentOffset = 0
 	var totalBytes = len(data)
 	last := false
 
 	for currentOffset < totalBytes {
 		var thisByte byte = data[currentOffset]
-		var mode = opmode[thisByte]
-		var bytesRequired = 0
-
-		switch {
-		case (mode > MARK3):
-			bytesRequired = 2
-		case (mode > MARK2):
-			bytesRequired = 1
-		}
-
-		var name int
+		name, mode := decode(thisByte, nmos)
+		var bytesRequired = operandBytes(mode)
 
 		if asmType == DATA {
 			bytesRequired = 0
 			mode = IMP
-			name = len(opstring) - 1
-		} else {
-			name = opname[thisByte]
-			if name == I_XXX {
-				mode = IMP
-				bytesRequired = 0
-			}
+			name = I_XXX
 		}
 
 		var outputStr = fmt.Sprintf("%02X ", baseAddress+currentOffset)
@@ -587,7 +695,8 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 	wipeComments := flags.Bool("wipe", false, "Erase all comments")
 	commentColumn := flags.Int("column", 28, "Column number for comments")
 	useConsole := flags.Bool("dry", false, "Dry run (output to stdout rather than the specifed file)")
-	// TODO _ = flags.Bool("beebasm", false, "Write out beebasm compatible source")
+	sourceOutput := flags.String("source", "", "Also write source which can be reassembled to this `file`")
+	assembler := flags.String("asm", BARON, "The `assembler` to write source for (baron or beebasm)")
 
 	usageFunc := func() {
 		fmt.Fprintln(stderr, "Usage: bbc-disgo [options] <control file>")
@@ -608,13 +717,19 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 		return 2
 	}
 
-	sourceFilename, targetFilename, _, p, err := parseControlFile(flags.Arg(0))
+	if *assembler != BARON && *assembler != BEEBASM {
+		fmt.Fprintf(stderr, "Unknown assembler %q (use baron or beebasm)\n", *assembler)
+		return 2
+	}
+
+	control, err := parseControlFile(flags.Arg(0))
 
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
 
+	sourceFilename, targetFilename := control.loadFile, control.saveFile
 	fmt.Fprintln(stderr, "Looking at", sourceFilename)
 
 	data, err := os.ReadFile(sourceFilename)
@@ -658,7 +773,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 		of = stdout
 	}
 
-	for _, v := range p {
+	for _, v := range control.blocks {
 		thisSlice := data[v[0].offset : 1+v[len(v)-1].offset]
 		var thisSliceType string
 		if v[0].bytetype == 0 {
@@ -669,7 +784,7 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 			thisSliceType = "undefined"
 		}
 		fmt.Fprintf(stderr, "Disassembling slice length %d address 0x%x type %s\n", len(thisSlice), v[0].address, thisSliceType)
-		if err := dis(thisSlice, v[0].address, v[0].bytetype, of, comments, *commentColumn); err != nil {
+		if err := dis(thisSlice, v[0].address, v[0].bytetype, of, comments, *commentColumn, control.nmos); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -702,6 +817,19 @@ func run(args []string, stdout io.Writer, stderr io.Writer) int {
 		if !*wipeComments {
 			fmt.Fprintln(stderr, "Applied", commentsApplied, "comments to", targetFilename)
 		}
+	}
+
+	if *sourceOutput != "" {
+		var source bytes.Buffer
+		if err := writeSource(&source, *assembler, control, data, comments); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if err := writeOutput(*sourceOutput, source.Bytes(), false); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stderr, "Wrote", *assembler, "source to", *sourceOutput)
 	}
 
 	fmt.Fprintln(stderr, "OK")

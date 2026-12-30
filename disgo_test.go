@@ -43,7 +43,7 @@ func TestBranchTargets(t *testing.T) {
 	}
 	for _, tt := range tests {
 		var out bytes.Buffer
-		dis([]byte{0x10, tt.offset}, 0x2000, CODE, &out, nil, 28)
+		dis([]byte{0x10, tt.offset}, 0x2000, CODE, &out, nil, 28, false)
 		if got := strings.TrimSpace(out.String()); !strings.HasSuffix(got, tt.want) {
 			t.Errorf("offset %02X: got %q, want %q", tt.offset, got, tt.want)
 		}
@@ -65,7 +65,7 @@ func TestDataBlockRange(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			bin := writeFile(t, "in.bin", "\xEA\xEA\xEA\xEA")
 			ctl := writeFile(t, "in.ctl", fmt.Sprintf("load %s\nbase 0x2000\ndata %s\n", bin, tt.data))
-			_, _, _, _, err := parseControlFile(ctl)
+			_, err := parseControlFile(ctl)
 			if tt.wantErr == "" {
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
@@ -104,14 +104,14 @@ func TestSaveComments(t *testing.T) {
 func TestCommentRoundTrip(t *testing.T) {
 	code := []byte{0xA9, 0x02, 0x60}
 	var first bytes.Buffer
-	dis(code, 0x2000, CODE, &first, []Comment{{address: 0x2002, comment: " done"}}, 28)
+	dis(code, 0x2000, CODE, &first, []Comment{{address: 0x2002, comment: " done"}}, 28, false)
 
 	comments, skipped, err := saveComments(writeFile(t, "out.dis", first.String()), 28)
 	if err != nil || len(skipped) != 0 {
 		t.Fatalf("err %v, skipped %q", err, skipped)
 	}
 	var second bytes.Buffer
-	dis(code, 0x2000, CODE, &second, comments, 28)
+	dis(code, 0x2000, CODE, &second, comments, 28, false)
 	if !strings.Contains(first.String(), "; done") || first.String() != second.String() {
 		t.Errorf("comments changed: %q then %q", first.String(), second.String())
 	}
@@ -175,6 +175,7 @@ func TestRunExitCodes(t *testing.T) {
 		{"help", []string{"-h"}, 0},
 		{"no arguments", nil, 2},
 		{"unknown flag", []string{"--nope", good}, 2},
+		{"unknown assembler", []string{"--asm", "nope", good}, 2},
 		{"missing control file", []string{good + ".missing"}, 1},
 		{"no output file", []string{noSave}, 1},
 		{"unwritable output", []string{badSave}, 1},
@@ -196,15 +197,15 @@ func TestControlFileCommands(t *testing.T) {
 	bin := writeFile(t, "in.bin", "\xEA\xEA\xEA\xEA\xEA\xEA")
 	valid := fmt.Sprintf("# a comment\n; another\n\n  load %s\nbase\t0x2000\nexec 0x2001\nsave my file.dis\n", bin)
 
-	load, save, exec, blocks, err := parseControlFile(writeFile(t, "ok.ctl", valid+"data 0x2001, 2\ndata 0x2005,1\n"))
+	c, err := parseControlFile(writeFile(t, "ok.ctl", valid+"data 0x2001, 2\ndata 0x2005,1\n"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if load != bin || save != "my file.dis" || exec != 0x2001 {
-		t.Errorf("got load %q, save %q, exec 0x%x", load, save, exec)
+	if c.loadFile != bin || c.saveFile != "my file.dis" || c.exec != 0x2001 {
+		t.Errorf("got load %q, save %q, exec 0x%x", c.loadFile, c.saveFile, c.exec)
 	}
 	var got []string
-	for _, b := range blocks {
+	for _, b := range c.blocks {
 		got = append(got, fmt.Sprintf("%x+%d:%d", b[0].address, len(b), b[0].bytetype))
 	}
 	want := fmt.Sprintf("2000+1:%[1]d 2001+2:%[2]d 2003+2:%[1]d 2005+1:%[2]d", CODE, DATA)
@@ -213,14 +214,14 @@ func TestControlFileCommands(t *testing.T) {
 	}
 
 	for _, bad := range []string{"dtaa 0x2000,1", "database 0x2000,1", "data0x2000,1"} {
-		_, _, _, _, err := parseControlFile(writeFile(t, "bad.ctl", valid+bad+"\n"))
+		_, err := parseControlFile(writeFile(t, "bad.ctl", valid+bad+"\n"))
 		if err == nil || !strings.Contains(err.Error(), "unknown command") || !strings.Contains(err.Error(), "line 8") {
 			t.Errorf("%q: got error %v, want unknown command on line 8", bad, err)
 		}
 	}
 
 	// Longer than the scanner can handle, so this checks read errors aren't ignored
-	if _, _, _, _, err := parseControlFile(writeFile(t, "long.ctl", valid+"#"+strings.Repeat("x", 100000))); err == nil {
+	if _, err := parseControlFile(writeFile(t, "long.ctl", valid+"#"+strings.Repeat("x", 100000))); err == nil {
 		t.Error("expected an error for an overlong line")
 	}
 }

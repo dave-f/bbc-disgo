@@ -21,6 +21,8 @@ However there are a few options too:
 ````
 --wipe     Don't parse comments out of the target file, ie. wipe all comments (default off)
 --column n Look for comment indicator (currently ';') at specified column (default 28)
+--source f Also write source which can be reassembled to the file f (see below)
+--asm x    The assembler to write source for: baron or beebasm (default baron)
 --dry      Write disassembly to stdout rather than the target file (default off)
 ````
 
@@ -30,19 +32,35 @@ Messages are written to stderr, so the output of `--dry` can be piped or redirec
 
 # Control file commands
 
-The control file currently supports 5 commands:
+The control file supports these commands:
 
 ````
 load <string>           Specifies the input file (ie. a 6502 binary)
 base <address>          Set the base address
-exec <address>          Set the execution address (currently unused)
+exec <address>          Set the execution address (only used for --source)
 data <address>,<length> Mark the range at address,length as data
 save <string>           Set the output file
+cpu <6502|65c02>        Set the processor (default 65c02).  With 6502, the 65C02's extra
+                        instructions are undefined
+words <address>,<count>[,<stride>]
+                        Mark a table of 16 bit addresses as data.  Each is stride bytes
+                        after the last (default 2)
+reloc <address>,<length>,<runtime>
+                        The range at address,length is moved to runtime before it's used
+label <address> <name>  Name an address
 ````
 
 Any other command is an error.  Blank lines and lines starting with `#` or `;` are ignored.
 
 Numbers (ie `address` and `length`) can be decimal or hex (prefixed with `0x`).  See `example-control-file` for an example of a control file.
+
+# Reassembling
+
+With `--source`, the program is also written out as source for [baron](https://github.com/waitingforvsync/baron), or [beebasm](https://github.com/stardot/beebasm) with `--asm beebasm`, which should assemble to an identical file.  Labels are made for every address that's referred to, and comments are copied from the target file.  The file is overwritten each time, and is written even with `--dry`.
+
+The `words`, `reloc` and `label` commands only affect this source.  The addresses for `label` are the ones used when the program runs, ie. after any `reloc`; all the others are where the file loads.
+
+Addresses which are loaded in two halves (eg. `LDA #&46` and `LDA #&28`) can't be spotted, so are left as numbers.  These need fixing by hand before moving any code.
 
 # Example output
 
